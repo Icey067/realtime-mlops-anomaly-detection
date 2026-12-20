@@ -1,4 +1,4 @@
-# Sentinel Anomaly Detection
+# Sentinel · Real-time transaction anomaly detection
 
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.111%2B-009688?style=flat-square&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -6,30 +6,66 @@
 [![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-INT8-00599C?style=flat-square&logo=onnx&logoColor=white)](https://onnxruntime.ai/)
 [![Redis](https://img.shields.io/badge/Redis-Streams-DC382D?style=flat-square&logo=redis&logoColor=white)](https://redis.io/)
 
-A streaming anomaly detection service for financial transactions. A PyTorch
-autoencoder is trained only on normal transactions, exported to ONNX, and
-served through FastAPI. Redis Streams provide the ingestion path, Prometheus
-and Grafana provide telemetry, and a drift monitor can trigger retraining.
+Sentinel scores transactions on a CPU using a PyTorch autoencoder exported to ONNX. A separate Redis Streams consumer watches for changes in the input distribution and can trigger retraining.
+
+[Interactive walkthrough](https://icey-portfolio.vercel.app/projects/sentinel) · [Quick start](#quick-start) · [Evaluation](#evaluation) · [HTTP benchmark](#latency-benchmarking) · [Limitations](#known-limitations-and-trade-offs)
+
+## Results at a glance
+
+| Experiment | Result | Scope |
+| --- | --- | --- |
+| Local Locust run | **542.8 requests/s** · **2.09 ms p95** · 4.15 ms p99 | HTTP traffic, separate from Redis ingestion |
+| INT8 evaluation | **0.9377 ROC-AUC** · 0.4744 PR-AUC | 492 frauds and 56,863 held-out normal transactions |
+| Training-calibrated threshold | **80.69% recall** · **25.73% precision** | About one in four alerts corresponded to a labeled fraud |
+
+The load test is a historical local measurement. Hardware and concurrency for that run were not recorded here. The benchmark command below is an example for measuring your own setup.
 
 ## Architecture
 
+```mermaid
+flowchart TD
+  A[HTTP client] --> B[FastAPI]
+  B --> C[Scale features]
+  C --> D[ONNX Runtime]
+  D --> E[Compare reconstruction error to threshold]
+  B --> F[Prometheus metrics]
+  F --> G[Grafana]
+  H[Producer] --> I[Redis Streams]
+  I --> J[Consumer group]
+  J --> K{Valid payload?}
+  K -->|No| L[Dead-letter stream]
+  K -->|Yes| M[Sample features for drift]
+  M --> N[Publish drift score to Redis]
+  M -->|Drift exceeds cutoff| O[Retrain and write model files]
 ```
-producer -> Redis Stream -> consumer group -> validation + drift sampling
-                                     |
-                                     +-> drift monitor -> retrain pipeline
 
-client -> FastAPI /predict -> ONNX Runtime
-                     |
-                     +-> Prometheus /metrics
-                     +-> in-memory dashboard buffer
+The consumer does not send transactions to the prediction API. The two processes share files and a Redis drift score. **Restart the API after retraining** to serve the new model.
+
+## Quick start
+
+Use Python 3.11 or later. Run these commands from a terminal with Git installed.
+
+```bash
+git clone https://github.com/Icey067/realtime-mlops-anomaly-detection.git
+cd realtime-mlops-anomaly-detection
+python -m venv .venv
+source .venv/bin/activate  # Linux or macOS
+python -m pip install -r requirements.txt
 ```
 
-The API accepts direct HTTP requests, which is what the load test targets. The
-consumer validates stream payloads, records ingestion latency, samples features
-for drift detection, publishes the latest drift score to Redis for the
-dashboard, and triggers retraining. It does not call the inference endpoint.
-The consumer and API are separate processes; they share model artifacts on disk
-and the drift score in Redis, but not in-memory state.
+On Windows PowerShell, replace the activation line with `.venv\Scripts\Activate.ps1`.
+
+For the published evaluation, place the [Kaggle credit card dataset](https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud) at `data/creditcard.csv`. Training falls back to synthetic data when the file is missing. Use that fallback only to exercise the pipeline.
+
+A fresh clone needs the model files before the demo or predictor tests can run:
+
+```bash
+python -m src.model.train
+python -m src.model.quantize
+python demo.py
+```
+
+See [Running](#running) for the API, Redis consumer, frontend and Docker Compose. Run [evaluation](#evaluation) after training on the labeled dataset to regenerate model metrics.
 
 ## Dataset
 
@@ -106,17 +142,7 @@ The p98 threshold from the evaluation is slightly different from the training
 threshold because the evaluation scores the INT8 ONNX graph rather than the
 PyTorch checkpoint.
 
-## Setup
-
-```bash
-python -m venv .venv
-# Linux/macOS
-source .venv/bin/activate
-# Windows PowerShell
-.venv\Scripts\Activate.ps1
-
-pip install -r requirements.txt
-```
+## Configuration
 
 Optional development tooling:
 
@@ -129,14 +155,6 @@ CORS defaults to `http://localhost:3000`. Set `CORS_ALLOW_ORIGINS` to a JSON
 array when deploying the dashboard elsewhere.
 
 ## Running
-
-### Demo
-
-```bash
-python demo.py
-```
-
-Scores one normal and one anomalous payload with the loaded ONNX model.
 
 ### Tests and lint
 
@@ -151,7 +169,7 @@ and quantization first if they are absent.
 ### API
 
 ```bash
-uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+uvicorn src.api.main:app --host 127.0.0.1 --port 8000
 ```
 
 - Swagger: `http://localhost:8000/docs`
