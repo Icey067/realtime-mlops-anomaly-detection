@@ -367,9 +367,6 @@ not assert a fixed SLA.
   `data/creditcard.csv` or the synthetic fallback to train, and must run
   training plus quantization before the predictor or API tests can pass.
   `models/model_metadata.json` is tracked so the last evaluation is visible.
-- **`PROJECT_CONTEXT.md` and `PROJECT_SUMMARY.md` are stale.** Both predate the
-  fixes in this repository and contain older claims; treat `README.md` and
-  `models/model_metadata.json` as authoritative.
 
 ## License
 
