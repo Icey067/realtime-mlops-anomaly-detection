@@ -24,6 +24,7 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
+
 from src.config import get_settings
 from src.logging_config import configure_logging
 from src.model.predictor import AnomalyPredictor

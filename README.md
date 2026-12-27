@@ -14,11 +14,12 @@ Sentinel scores transactions on a CPU using a PyTorch autoencoder exported to ON
 
 | Experiment | Result | Scope |
 | --- | --- | --- |
-| Local Locust run | **542.8 requests/s** · **2.09 ms p95** · 4.15 ms p99 | HTTP traffic, separate from Redis ingestion |
-| INT8 evaluation | **0.9377 ROC-AUC** · 0.4744 PR-AUC | 492 frauds and 56,863 held-out normal transactions |
-| Training-calibrated threshold | **80.69% recall** · **25.73% precision** | About one in four alerts corresponded to a labeled fraud |
+| Local Locust run (10 users, 120s) | **1,982.3 requests/s** · **3.00 ms p95** · 4 ms p99 | `POST /predict`, 1 Uvicorn worker, Redis connected |
+| Local Locust run (200 users, `--processes 4`, 120s) | **1,689.0 requests/s** · **150.00 ms p95** · 650 ms p99 | `POST /predict`, 1 Uvicorn worker, Redis connected |
+| INT8 evaluation (15% test split) | **0.9412 ROC-AUC** · **0.6106 PR-AUC** | 492 frauds and 42,648 held-out normal test transactions |
+| Validation-calibrated threshold (`1.911275`) | **81.71% recall** · **32.08% precision** · **0.4607 F1** | TP 402, FP 851, FN 90 |
 
-The load test is a historical local measurement. Hardware and concurrency for that run were not recorded here. The benchmark command below is an example for measuring your own setup.
+Hardware, OS, worker count, commit hash, and exact benchmark commands are recorded in [Latency benchmarking](#latency-benchmarking).
 
 ## Architecture
 
@@ -74,8 +75,8 @@ The primary dataset is the
 dataset at `data/creditcard.csv` (284,807 rows, 492 frauds). It contains
 `Time`, `V1`-`V28`, `Amount`, and `Class`.
 
-- Training uses only `Class == 0` rows with an 80/20 train/validation split
-  (227,452 train, 56,863 validation).
+- Training uses only `Class == 0` rows with a 70/15/15 train/validation/test
+  split (199,020 train, 42,647 validation, 42,648 test).
 - `StandardScaler` is fitted on the training split and saved to
   `models/scaler.joblib`.
 - Training writes a 25,000-row sample of normal transactions to
@@ -108,39 +109,49 @@ Artifacts:
 
 ## Evaluation
 
-`src/model/eval.py` scores all 492 labeled frauds plus the 56,863 held-out
-normal validation rows. It computes PR-AUC, ROC-AUC, precision/recall at the
-calibrated threshold, and a precision/recall table at the 90th, 95th, 98th, and
-99th percentile cutoffs. Results are written to `models/model_metadata.json`.
+`src/model/eval.py` scores all 492 labeled frauds plus the 42,648 held-out
+normal test rows (15% split, matching `src/model/train.py`). The anomaly
+threshold is calibrated on the 15% validation split during training, and
+PR-AUC, ROC-AUC, precision/recall, and the percentile sensitivity table are
+reported on the held-out test split and written to `models/model_metadata.json`.
 
 ```bash
 python -m src.model.eval --dataset data/creditcard.csv
 ```
 
-Current results for the INT8 model in this working tree (see
-`model_metadata.json`):
+### Old vs. new metrics (INT8 model)
 
-| Metric | Value |
-| --- | --- |
-| PR-AUC | 0.4744 |
-| ROC-AUC | 0.9377 |
-| Calibrated threshold (p98) | 2.357169 |
-| Precision @ threshold | 0.2573 |
-| Recall @ threshold | 0.8069 |
-| F1 @ threshold | 0.3902 |
-| Normal validation MSE mean | 0.496236 |
-| Fraud MSE mean | 23.828154 |
+> **Note:** The higher precision and PR-AUC in the 70/15/15 run are **not**
+> a model improvement. The 15% test split evaluates the same 492 frauds against
+> 42,648 normal rows instead of 56,863 (~25% fewer normal rows), which raises
+> fraud prevalence in the evaluation set and mechanically lowers false-positive
+> count and raises precision/PR-AUC.
+
+| Metric | Old (80/20 val split) | New (70/15/15 test split) |
+| --- | --- | --- |
+| Normal eval samples | 56,863 | 42,648 |
+| Fraud samples | 492 | 492 |
+| PR-AUC | 0.4744 | 0.6106 |
+| ROC-AUC | 0.9377 | 0.9412 |
+| Calibrated threshold (p98) | 2.357169 | 1.911275 |
+| Precision @ threshold | 0.2573 | 0.3208 |
+| Recall @ threshold | 0.8069 | 0.8171 |
+| F1 @ threshold | 0.3902 | 0.4607 |
+| Normal MSE mean | 0.496236 | 0.464341 |
+| Fraud MSE mean | 23.828154 | 23.290460 |
+
+Sensitivity on the held-out test split:
 
 | Percentile | Threshold | Precision | Recall | F1 |
 | --- | --- | --- | --- | --- |
-| 90 | 0.677339 | 0.0698 | 0.8679 | 0.1293 |
-| 95 | 1.087482 | 0.1276 | 0.8455 | 0.2217 |
-| 98 | 2.391279 | 0.2586 | 0.8069 | 0.3917 |
-| 99 | 4.683973 | 0.3747 | 0.6931 | 0.4864 |
+| 90 | 0.729374 | 0.0906 | 0.8638 | 0.1640 |
+| 95 | 1.048228 | 0.1616 | 0.8354 | 0.2708 |
+| 98 | 1.906232 | 0.3203 | 0.8171 | 0.4602 |
+| 99 | 3.252308 | 0.4754 | 0.7866 | 0.5926 |
 
-The p98 threshold from the evaluation is slightly different from the training
-threshold because the evaluation scores the INT8 ONNX graph rather than the
-PyTorch checkpoint.
+The p98 threshold from the evaluation (`1.906232`) is slightly different from
+the training threshold (`1.911275`) because training calibrates on the PyTorch
+validation split while evaluation scores the INT8 ONNX graph on the test split.
 
 ## Configuration
 
@@ -204,9 +215,13 @@ python -m src.ingestion.producer --drift-interval 20
 The producer replays `data/creditcard.csv` when present, otherwise it generates
 synthetic payloads. On every drift interval it scales `Amount` and `V1`-`V28` by
 30% to simulate distribution shift. The consumer validates payloads, routes
-invalid messages to `transactions:dlq`, samples features for the drift monitor,
+invalid messages to `transactions:dlq`, buffers recent valid transactions that
+score at or below the anomaly threshold, samples features for the drift monitor,
 writes the drift score to `sentinel:drift_score`, and triggers the retrain
-pipeline when the score exceeds `0.15`.
+pipeline when the score exceeds `0.15`. Drift retraining combines the baseline
+with the buffered recent normal transactions in a staging directory and replaces
+the live model only if the candidate does no worse on held-out old and recent
+splits; the retrain cooldown applies after failures as well as successes.
 
 ### Frontend
 
@@ -238,21 +253,45 @@ more workers, until the metrics are backed by a shared store.
 Measured latency depends on the host, CPU, Python version, and concurrent load.
 Run the benchmark locally rather than relying on numbers from another machine.
 
-The quantization script prints per-sample ONNX latency:
+The quantization script prints per-sample ONNX latency (measured after retraining
+at `0.006 ms/sample` FP32 and `0.007 ms/sample` INT8):
 
 ```bash
 python -m src.model.quantize
 ```
 
-For end-to-end HTTP latency, start the API and run Locust:
+For end-to-end HTTP latency, start the API with Redis connected and run Locust.
+The results below were recorded at commit `769a2d5` on Arch Linux
+(`7.3.11-arch1-2 x86_64`), Intel Core i7-14650HX (16 cores / 24 logical CPUs),
+15 GiB RAM, 1 Uvicorn worker on `127.0.0.1:8001`, with `redis:7-alpine` on port
+`6379`:
+
+| Users | Spawn rate | Extra flags | Total `/predict` reqs | Failures | Throughput | Avg | p95 | p99 | Locust CPU warnings |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 10 | 10/s | — | 237,689 | 0 | 1,982.3 req/s | 2.19 ms | 3.00 ms | 4 ms | None |
+| 50 | 20/s | — | 181,560 | 0 | 1,514.0 req/s | 22.99 ms | 28.00 ms | 42 ms | None |
+| 200 | 20/s | `--processes 4` | 202,742 | 0 | 1,689.0 req/s | 95 ms | 150.00 ms | 650 ms | None |
+
+Commands used:
 
 ```bash
-locust -f benchmarks/locustfile.py --host http://localhost:8000 --headless -u 200 -r 20 -t 60s
+uvicorn src.api.main:app --host 127.0.0.1 --port 8001
+locust -f benchmarks/locustfile.py --host http://127.0.0.1:8001 --headless -u 10 -r 10 -t 120s --csv=benchmarks/results/u10_120s/locust --html=benchmarks/results/u10_120s/report.html
+locust -f benchmarks/locustfile.py --host http://127.0.0.1:8001 --headless -u 50 -r 20 -t 120s --csv=benchmarks/results/u50_120s/locust --html=benchmarks/results/u50_120s/report.html
+locust -f benchmarks/locustfile.py --host http://127.0.0.1:8001 --headless -u 200 -r 20 -t 120s --processes 4 --csv=benchmarks/results/u200_120s/locust --html=benchmarks/results/u200_120s/report.html
 ```
 
-The test stops with a summary and prints p95 for `/predict`. Choose the user
-count and spawn rate for your environment. The Locust file does not assert a
-fixed SLA.
+The test stops with a summary and prints p95 for `/predict` over the full run.
+Choose the user count and spawn rate for your environment. The Locust file does
+not assert a fixed SLA.
+
+### Verification notes
+
+- `pytest tests -v`: **22 passed** (covering API endpoints, schemas, predictor,
+  drift monitor, consumer normal-buffer filtering, 70/15/15 splitting, metadata
+  preservation, cooldown after failure, and replacement gating).
+- Not verified in this run: `ruff check` (`ruff` is not installed in `.venv`),
+  the full `docker compose up` stack, and the React frontend.
 
 ## Project layout
 
@@ -280,6 +319,7 @@ fixed SLA.
 │   ├── test_api.py
 │   ├── test_ingestion.py
 │   ├── test_predictor.py
+│   ├── test_retrain.py
 │   └── test_schemas.py
 ├── demo.py
 ├── pyproject.toml                # project metadata, ruff, pytest
@@ -297,15 +337,19 @@ fixed SLA.
 - **Drift heuristics.** A feature is counted as drifted when `p < 0.01` and
   normalized Wasserstein distance is above `0.20`. The overall score is the
   fraction of drifted features. These cutoffs are not tuned.
+- **Drift checks include `Time`.** `DataDriftMonitor` monitors all 30 input
+  features including `Time`, so replaying transactions sequentially (rather than
+  shuffling) can flag replay order itself as distribution drift.
+- **Retraining uses a smaller sample.** Drift retraining trains on the
+  sampled baseline (up to 25,000 rows) plus the recent normal buffer (up to
+  2,000 rows), which is far fewer rows than the original 199,020-row training
+  split.
 - **Retraining is in-process.** The retrain pipeline uses a background thread
   and writes artifacts to disk. With multiple processes there is no
   cross-process lock, so concurrent retrains can race.
 - **The API does not reload retrained artifacts.** `hot_reload()` runs in the
   consumer process that triggered the job. Restart the API (or add a reload
   endpoint) to serve the new model.
-- **Retraining clears the evaluation block.** `train_autoencoder()` rewrites
-  `model_metadata.json` without the previous `evaluation` data. Run
-  `python -m src.model.eval` again after a retrain to restore metrics.
 - **Stream delivery.** Invalid messages go to a DLQ, but there is no
   `XAUTOCLAIM` loop for messages left pending by a crashed consumer. The
   consumer also exits on Redis connection errors and relies on the container

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import tempfile
@@ -80,33 +81,40 @@ class RetrainPipeline:
         self,
         old_predictor: AnomalyPredictor,
         candidate_predictor: AnomalyPredictor,
-        old_test: np.ndarray,
-        recent_test: np.ndarray | None,
+        old_val: np.ndarray,
+        recent_val: np.ndarray | None,
     ) -> bool:
-        """Accept candidate only if it does no worse on held-out old and recent data."""
+        """Accept candidate only if it does no worse on held-out old and recent validation data."""
         if not candidate_predictor.is_ready:
             logger.error("Candidate predictor failed to load; rejecting replacement")
             return False
 
-        if not old_predictor.is_ready:
+        if not old_predictor.is_ready or old_predictor.scaler is None:
             return True
 
-        old_mse_on_old = float(np.mean(old_predictor.score_features(old_test)))
-        new_mse_on_old = float(np.mean(candidate_predictor.score_features(old_test)))
+        ref_scaler = old_predictor.scaler
+
+        def _fair_mse(predictor: AnomalyPredictor, raw_features: np.ndarray) -> float:
+            recon_raw = predictor.reconstruct_features(raw_features)
+            diff = ref_scaler.transform(raw_features) - ref_scaler.transform(recon_raw)
+            return float(np.mean(diff**2))
+
+        old_mse_on_old = _fair_mse(old_predictor, old_val)
+        new_mse_on_old = _fair_mse(candidate_predictor, old_val)
         if new_mse_on_old > old_mse_on_old:
             logger.warning(
-                "Rejecting retrained model: held-out old MSE worsened (%.6f -> %.6f)",
+                "Rejecting retrained model: validation old MSE worsened (%.6f -> %.6f)",
                 old_mse_on_old,
                 new_mse_on_old,
             )
             return False
 
-        if recent_test is not None and len(recent_test) > 0:
-            old_mse_on_recent = float(np.mean(old_predictor.score_features(recent_test)))
-            new_mse_on_recent = float(np.mean(candidate_predictor.score_features(recent_test)))
+        if recent_val is not None and len(recent_val) > 0:
+            old_mse_on_recent = _fair_mse(old_predictor, recent_val)
+            new_mse_on_recent = _fair_mse(candidate_predictor, recent_val)
             if new_mse_on_recent > old_mse_on_recent:
                 logger.warning(
-                    "Rejecting retrained model: held-out recent MSE worsened (%.6f -> %.6f)",
+                    "Rejecting retrained model: validation recent MSE worsened (%.6f -> %.6f)",
                     old_mse_on_recent,
                     new_mse_on_recent,
                 )
@@ -130,13 +138,13 @@ class RetrainPipeline:
             old_features = self._load_baseline_features()
             old_train, old_val, old_test = split_normal_data(old_features, random_state=42)
 
-            recent_test: np.ndarray | None = None
+            recent_val: np.ndarray | None = None
             if recent_samples and len(recent_samples) >= 3:
                 recent_arr = np.asarray(recent_samples, dtype=np.float32)
-                rec_train, rec_val, recent_test = split_normal_data(recent_arr, random_state=42)
+                rec_train, recent_val, rec_test = split_normal_data(recent_arr, random_state=42)
                 X_train = np.vstack([old_train, rec_train])
-                X_val = np.vstack([old_val, rec_val])
-                X_test = np.vstack([old_test, recent_test])
+                X_val = np.vstack([old_val, recent_val])
+                X_test = np.vstack([old_test, rec_test])
             else:
                 X_train, X_val, X_test = old_train, old_val, old_test
 
@@ -167,8 +175,16 @@ class RetrainPipeline:
 
                 old_predictor = AnomalyPredictor(self.settings)
                 cand_predictor = AnomalyPredictor(staged_settings)
-                if not self._passes_replacement_gate(old_predictor, cand_predictor, old_test, recent_test):
+                if not self._passes_replacement_gate(old_predictor, cand_predictor, old_val, recent_val):
                     return False
+
+                staged_meta = stage_dir / "model_metadata.json"
+                if staged_meta.exists():
+                    with open(staged_meta, encoding="utf-8") as f:
+                        meta = json.load(f)
+                    meta.pop("evaluation", None)
+                    with open(staged_meta, "w", encoding="utf-8") as f:
+                        json.dump(meta, f, indent=2)
 
                 live_models_dir = self.settings.MODEL_CHECKPOINT_PATH.parent
                 live_models_dir.mkdir(parents=True, exist_ok=True)
@@ -176,9 +192,8 @@ class RetrainPipeline:
                     if src_path.is_file():
                         shutil.copy2(src_path, live_models_dir / src_path.name)
 
-            combined = np.vstack([X_train, X_val, X_test])
-            baseline_df = pd.DataFrame(combined, columns=FEATURE_COLUMNS)
-            baseline_sample = baseline_df.sample(n=min(len(baseline_df), 25000), random_state=42)
+            train_df = pd.DataFrame(X_train, columns=FEATURE_COLUMNS)
+            baseline_sample = train_df.sample(n=min(len(train_df), 25000), random_state=42)
             self.settings.BASELINE_DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
             baseline_sample.to_csv(self.settings.BASELINE_DATA_PATH, index=False)
 

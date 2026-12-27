@@ -4,7 +4,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
-
 from src.config import Settings
 from src.ingestion.consumer import TransactionConsumer
 from src.ingestion.producer import TransactionProducer

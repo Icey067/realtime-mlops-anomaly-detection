@@ -116,6 +116,15 @@ class AnomalyPredictor:
             inference_latency_ms=round(latency_ms, 3),
         )
 
+    def reconstruct_features(self, features: np.ndarray) -> np.ndarray:
+        """Return reconstructed features in the original (unscaled) feature space."""
+        if not self.is_ready or self.session is None or self.scaler is None:
+            raise RuntimeError("Model artifacts are not loaded; reconstruction is unavailable")
+
+        scaled = self.scaler.transform(features).astype(np.float32)
+        reconstructed_scaled = self.session.run(None, {self.input_name: scaled})[0]
+        return self.scaler.inverse_transform(reconstructed_scaled).astype(np.float32)
+
     def score_features(self, features: np.ndarray) -> np.ndarray:
         """Return per-row reconstruction MSE for a 2-D raw feature array."""
         if not self.is_ready or self.session is None or self.scaler is None:

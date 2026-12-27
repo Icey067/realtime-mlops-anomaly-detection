@@ -98,11 +98,6 @@ def load_and_preprocess_data(
         df_normal = df
         logger.info("No 'Class' column found; using all %d records", len(df_normal))
 
-    baseline_path.parent.mkdir(parents=True, exist_ok=True)
-    baseline_sample = df_normal.sample(n=min(len(df_normal), 25000), random_state=42)
-    baseline_sample.to_csv(baseline_path, index=False)
-    logger.info("Wrote drift baseline with %d normal rows to %s", len(baseline_sample), baseline_path)
-
     X = df_normal[FEATURE_COLUMNS].values.astype(np.float32)
     X_train, X_val, X_test = split_normal_data(X, random_state=42)
     logger.info(
@@ -111,6 +106,12 @@ def load_and_preprocess_data(
         len(X_val),
         len(X_test),
     )
+
+    baseline_path.parent.mkdir(parents=True, exist_ok=True)
+    train_df = pd.DataFrame(X_train, columns=FEATURE_COLUMNS)
+    baseline_sample = train_df.sample(n=min(len(train_df), 25000), random_state=42)
+    baseline_sample.to_csv(baseline_path, index=False)
+    logger.info("Wrote drift baseline with %d training rows to %s", len(baseline_sample), baseline_path)
 
     return _scale_and_save_splits(X_train, X_val, X_test, scaler_path)
 

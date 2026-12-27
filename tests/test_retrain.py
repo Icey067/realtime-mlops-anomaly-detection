@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
-
 from src.config import Settings
 from src.mlops.retrain_pipeline import RetrainPipeline
 from src.model.eval import load_evaluation_data
@@ -100,33 +99,80 @@ def test_retrain_cooldown_applies_after_failure(tmp_path) -> None:
 
 
 def test_replacement_gate_rejects_worse_model_and_accepts_better() -> None:
+    from sklearn.preprocessing import StandardScaler
+
     pipeline = RetrainPipeline()
-    old_test = np.zeros((10, 30), dtype=np.float32)
-    recent_test = np.ones((10, 30), dtype=np.float32)
+    old_val = np.zeros((10, 30), dtype=np.float32)
+    recent_val = np.ones((10, 30), dtype=np.float32)
 
-    old_pred = MagicMock(is_ready=True)
-    old_pred.score_features.side_effect = lambda x: np.full(len(x), 0.5)
+    scaler = StandardScaler().fit(np.vstack([old_val, recent_val]))
+    old_pred = MagicMock(is_ready=True, scaler=scaler)
+    # Reconstruction with error 0.5 in scaled space -> recon_raw = raw + 0.5 * scale
+    old_pred.reconstruct_features.side_effect = lambda x: x + 0.5 * scaler.scale_
 
-    worse_old_pred = MagicMock(is_ready=True)
-    worse_old_pred.score_features.side_effect = [
-        np.full(10, 0.6),  # worse on old_test
-        np.full(10, 0.2),
+    worse_old_pred = MagicMock(is_ready=True, scaler=scaler)
+    worse_old_pred.reconstruct_features.side_effect = [
+        old_val + 0.6 * scaler.scale_,  # worse on old_val
+        recent_val + 0.2 * scaler.scale_,
     ]
-    assert pipeline._passes_replacement_gate(old_pred, worse_old_pred, old_test, recent_test) is False
+    assert pipeline._passes_replacement_gate(old_pred, worse_old_pred, old_val, recent_val) is False
 
-    worse_recent_pred = MagicMock(is_ready=True)
-    worse_recent_pred.score_features.side_effect = [
-        np.full(10, 0.4),  # better on old_test
-        np.full(10, 0.7),  # worse on recent_test
+    worse_recent_pred = MagicMock(is_ready=True, scaler=scaler)
+    worse_recent_pred.reconstruct_features.side_effect = [
+        old_val + 0.4 * scaler.scale_,  # better on old_val
+        recent_val + 0.7 * scaler.scale_,  # worse on recent_val
     ]
-    assert pipeline._passes_replacement_gate(old_pred, worse_recent_pred, old_test, recent_test) is False
+    assert pipeline._passes_replacement_gate(old_pred, worse_recent_pred, old_val, recent_val) is False
 
-    better_pred = MagicMock(is_ready=True)
-    better_pred.score_features.side_effect = [
-        np.full(10, 0.4),
-        np.full(10, 0.4),
+    better_pred = MagicMock(is_ready=True, scaler=scaler)
+    better_pred.reconstruct_features.side_effect = [
+        old_val + 0.4 * scaler.scale_,
+        recent_val + 0.4 * scaler.scale_,
     ]
-    assert pipeline._passes_replacement_gate(old_pred, better_pred, old_test, recent_test) is True
+    assert pipeline._passes_replacement_gate(old_pred, better_pred, old_val, recent_val) is True
+
+
+def test_retrain_job_clears_stale_evaluation_when_model_replaced(tmp_path) -> None:
+    models_dir = tmp_path / "models"
+    models_dir.mkdir()
+    baseline_path = tmp_path / "baseline.csv"
+    _make_dataset(baseline_path, n_normal=60, n_fraud=0)
+
+    live_meta = models_dir / "model_metadata.json"
+    live_meta.write_text(
+        json.dumps({"evaluation": {"roc_auc": 0.94}, "marker": "original"}),
+        encoding="utf-8",
+    )
+
+    settings = Settings(
+        BASELINE_DATA_PATH=baseline_path,
+        DATASET_PATH=tmp_path / "creditcard.csv",
+        SCALER_PATH=models_dir / "scaler.joblib",
+        MODEL_CHECKPOINT_PATH=models_dir / "autoencoder.pt",
+        ONNX_MODEL_PATH=models_dir / "autoencoder.onnx",
+        ONNX_QUANTIZED_PATH=models_dir / "autoencoder_int8.onnx",
+        MLFLOW_TRACKING_URI=f"file://{tmp_path / 'mlruns'}",
+    )
+    pipeline = RetrainPipeline(settings=settings)
+    alert = DriftAlertPayload(
+        drift_score=0.4,
+        threshold=0.15,
+        drifted_features=["V1"],
+        alert_level="CRITICAL",
+        retrigger_training=True,
+    )
+    recent_samples = np.zeros((30, len(FEATURE_COLUMNS)), dtype=np.float32).tolist()
+
+    with (
+        patch("src.model.quantize.benchmark_sessions", return_value=(0.1, 0.1)),
+        patch.object(pipeline, "_passes_replacement_gate", return_value=True),
+    ):
+        accepted = pipeline._execute_retrain_job(alert, recent_samples=recent_samples)
+
+    assert accepted is True
+    updated_meta = json.loads(live_meta.read_text(encoding="utf-8"))
+    assert "evaluation" not in updated_meta
+    assert settings.MODEL_CHECKPOINT_PATH.exists()
 
 
 def test_retrain_job_keeps_old_model_when_gate_rejects(tmp_path) -> None:
