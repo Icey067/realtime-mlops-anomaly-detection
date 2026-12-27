@@ -61,7 +61,7 @@ def on_test_stop(environment, **kwargs) -> None:
     if not stats or stats.num_requests == 0:
         return
 
-    p95 = stats.get_current_response_time_percentile(0.95)
+    p95 = stats.get_response_time_percentile(0.95)
     print("\n" + "=" * 60)
     print("Load test summary (/predict)")
     print("=" * 60)

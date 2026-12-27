@@ -46,12 +46,44 @@ def generate_synthetic_creditcard_data(num_samples: int = 15000) -> pd.DataFrame
     return pd.DataFrame(df_dict)
 
 
+FEATURE_COLUMNS = ["Time"] + [f"V{i}" for i in range(1, 29)] + ["Amount"]
+
+
+def split_normal_data(
+    features: np.ndarray,
+    random_state: int = 42,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Split normal features 70/15/15 into train, validation, and test sets."""
+    X_train, X_temp = train_test_split(features, test_size=0.30, random_state=random_state)
+    X_val, X_test = train_test_split(X_temp, test_size=0.50, random_state=random_state)
+    return X_train, X_val, X_test
+
+
+def _scale_and_save_splits(
+    X_train: np.ndarray,
+    X_val: np.ndarray,
+    X_test: np.ndarray,
+    scaler_path: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, StandardScaler]:
+    """Fit StandardScaler on train split only, transform all splits, and persist scaler."""
+    scaler = StandardScaler()
+    X_train_scaled = scaler.fit_transform(X_train).astype(np.float32)
+    X_val_scaled = scaler.transform(X_val).astype(np.float32)
+    X_test_scaled = scaler.transform(X_test).astype(np.float32)
+
+    scaler_path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(scaler, scaler_path)
+    logger.info("Persisted fitted StandardScaler to: %s", scaler_path)
+
+    return X_train_scaled, X_val_scaled, X_test_scaled, scaler
+
+
 def load_and_preprocess_data(
     data_path: Path,
     baseline_path: Path,
     scaler_path: Path,
-) -> tuple[np.ndarray, np.ndarray, StandardScaler]:
-    """Load the dataset, keep normal transactions, fit the scaler, and split train/val."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, StandardScaler]:
+    """Load the dataset, keep normal transactions, fit the scaler, and split 70/15/15."""
     if data_path.exists():
         logger.info("Loading dataset from %s", data_path)
         df = pd.read_csv(data_path)
@@ -59,7 +91,6 @@ def load_and_preprocess_data(
         logger.warning("Dataset not found at %s; generating a synthetic fallback", data_path)
         df = generate_synthetic_creditcard_data(num_samples=25000)
 
-    expected_cols = ["Time"] + [f"V{i}" for i in range(1, 29)] + ["Amount"]
     if "Class" in df.columns:
         df_normal = df[df["Class"] == 0]
         logger.info("Kept %d of %d normal records", len(df_normal), len(df))
@@ -72,19 +103,16 @@ def load_and_preprocess_data(
     baseline_sample.to_csv(baseline_path, index=False)
     logger.info("Wrote drift baseline with %d normal rows to %s", len(baseline_sample), baseline_path)
 
-    X = df_normal[expected_cols].values.astype(np.float32)
-    X_train, X_val = train_test_split(X, test_size=0.20, random_state=42)
-    logger.info("Training set: %d rows; validation set: %d rows", len(X_train), len(X_val))
+    X = df_normal[FEATURE_COLUMNS].values.astype(np.float32)
+    X_train, X_val, X_test = split_normal_data(X, random_state=42)
+    logger.info(
+        "Split normal data 70/15/15 -> train: %d | val: %d | test: %d",
+        len(X_train),
+        len(X_val),
+        len(X_test),
+    )
 
-    scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train).astype(np.float32)
-    X_val_scaled = scaler.transform(X_val).astype(np.float32)
-
-    scaler_path.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(scaler, scaler_path)
-    logger.info("Persisted fitted StandardScaler to: %s", scaler_path)
-
-    return X_train_scaled, X_val_scaled, scaler
+    return _scale_and_save_splits(X_train, X_val, X_test, scaler_path)
 
 
 def train_autoencoder(
@@ -92,6 +120,7 @@ def train_autoencoder(
     epochs: int | None = None,
     batch_size: int | None = None,
     learning_rate: float | None = None,
+    train_val_test_raw: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[Autoencoder, float]:
     """Train the autoencoder and calibrate the anomaly threshold from validation MSE."""
     settings = settings or get_settings()
@@ -102,17 +131,33 @@ def train_autoencoder(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logger.info("Training on %s", device)
 
-    X_train, X_val, _ = load_and_preprocess_data(
-        data_path=settings.DATASET_PATH,
-        baseline_path=settings.BASELINE_DATA_PATH,
-        scaler_path=settings.SCALER_PATH,
-    )
+    if train_val_test_raw is not None:
+        X_train_raw, X_val_raw, X_test_raw = train_val_test_raw
+        X_train, X_val, X_test, _ = _scale_and_save_splits(
+            X_train_raw,
+            X_val_raw,
+            X_test_raw,
+            settings.SCALER_PATH,
+        )
+    else:
+        X_train, X_val, X_test, _ = load_and_preprocess_data(
+            data_path=settings.DATASET_PATH,
+            baseline_path=settings.BASELINE_DATA_PATH,
+            scaler_path=settings.SCALER_PATH,
+        )
 
     train_dataset = TensorDataset(torch.from_numpy(X_train))
     val_dataset = TensorDataset(torch.from_numpy(X_val))
+    test_dataset = TensorDataset(torch.from_numpy(X_test))
 
-    train_loader = DataLoader(train_dataset, batch_size=b_size, shuffle=True, drop_last=True)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=min(b_size, len(train_dataset)),
+        shuffle=True,
+        drop_last=len(train_dataset) > b_size,
+    )
     val_loader = DataLoader(val_dataset, batch_size=b_size, shuffle=False)
+    test_loader = DataLoader(test_dataset, batch_size=b_size, shuffle=False)
 
     model = Autoencoder(
         input_dim=settings.FEATURE_DIM,
@@ -198,13 +243,23 @@ def train_autoencoder(
             mse_per_sample = torch.mean((v_batch - reconstructed) ** 2, dim=1).cpu().numpy()
             val_errors.extend(mse_per_sample.tolist())
 
+    test_errors: list[float] = []
+    with torch.no_grad():
+        for (t_batch,) in test_loader:
+            t_batch = t_batch.to(device)
+            reconstructed = model(t_batch)
+            mse_per_sample = torch.mean((t_batch - reconstructed) ** 2, dim=1).cpu().numpy()
+            test_errors.extend(mse_per_sample.tolist())
+
     val_errors_arr = np.array(val_errors)
+    test_errors_arr = np.array(test_errors)
     anomaly_threshold = float(np.percentile(val_errors_arr, settings.ANOMALY_PERCENTILE_THRESHOLD))
     logger.info(
-        "Threshold (p%.1f): %.6f | validation MSE mean: %.6f | max: %.6f",
+        "Threshold (p%.1f): %.6f | validation MSE mean: %.6f | test MSE mean: %.6f | val max: %.6f",
         settings.ANOMALY_PERCENTILE_THRESHOLD,
         anomaly_threshold,
         float(val_errors_arr.mean()),
+        float(test_errors_arr.mean()),
         float(val_errors_arr.max()),
     )
 
@@ -212,7 +267,18 @@ def train_autoencoder(
     torch.save(model.state_dict(), settings.MODEL_CHECKPOINT_PATH)
     logger.info("Saved weights to %s", settings.MODEL_CHECKPOINT_PATH)
 
-    metadata = {
+    metadata_path = settings.MODEL_CHECKPOINT_PATH.parent / "model_metadata.json"
+    metadata: dict = {}
+    if metadata_path.exists():
+        try:
+            with open(metadata_path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                metadata = loaded
+        except Exception:
+            logger.warning("Could not read existing metadata at %s; recreating", metadata_path)
+
+    metadata.update({
         "model_type": "Autoencoder",
         "input_dim": settings.FEATURE_DIM,
         "hidden_dim": settings.HIDDEN_DIM,
@@ -220,10 +286,12 @@ def train_autoencoder(
         "anomaly_threshold": anomaly_threshold,
         "percentile": settings.ANOMALY_PERCENTILE_THRESHOLD,
         "val_mse_mean": float(val_errors_arr.mean()),
+        "test_mse_mean": float(test_errors_arr.mean()),
         "trained_at": time.time(),
         "train_samples": len(X_train),
-    }
-    metadata_path = settings.MODEL_CHECKPOINT_PATH.parent / "model_metadata.json"
+        "val_samples": len(X_val),
+        "test_samples": len(X_test),
+    })
     with open(metadata_path, "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)
     logger.info("Saved metadata to %s", metadata_path)

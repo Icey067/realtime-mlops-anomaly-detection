@@ -75,7 +75,7 @@ services:
       - CONSUMER_BATCH_SIZE=100
       - LATENCY_BUDGET_MS=10.0
     volumes:
-      - ../data:/app/data:ro
+      - ../data:/app/data
       - ../models:/app/models
     depends_on:
       redis:

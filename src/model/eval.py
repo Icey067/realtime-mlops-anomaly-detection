@@ -24,15 +24,13 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import train_test_split
-
 from src.config import get_settings
 from src.logging_config import configure_logging
 from src.model.predictor import AnomalyPredictor
+from src.model.train import FEATURE_COLUMNS, split_normal_data
 
 logger = logging.getLogger(__name__)
 
-FEATURE_COLUMNS = ["Time"] + [f"V{i}" for i in range(1, 29)] + ["Amount"]
 PERCENTILES = (90.0, 95.0, 98.0, 99.0)
 SCORE_CHUNK_SIZE = 4096
 
@@ -40,7 +38,7 @@ SCORE_CHUNK_SIZE = 4096
 def load_evaluation_data(
     dataset_path: Path,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
-    """Return normal validation features, fraud features, labels, and class counts."""
+    """Return normal test features (15% split), fraud features, labels, and class counts."""
     frame = pd.read_csv(dataset_path)
 
     missing = [column for column in FEATURE_COLUMNS + ["Class"] if column not in frame.columns]
@@ -53,13 +51,13 @@ def load_evaluation_data(
         raise ValueError("Dataset contains no labeled fraud rows (Class == 1)")
 
     normal_features = normal[FEATURE_COLUMNS].to_numpy(dtype=np.float32)
-    _, normal_validation = train_test_split(normal_features, test_size=0.20, random_state=42)
+    _, _, normal_test = split_normal_data(normal_features, random_state=42)
     fraud_features = fraud[FEATURE_COLUMNS].to_numpy(dtype=np.float32)
 
     labels = np.concatenate(
-        [np.zeros(len(normal_validation), dtype=np.int8), np.ones(len(fraud_features), dtype=np.int8)]
+        [np.zeros(len(normal_test), dtype=np.int8), np.ones(len(fraud_features), dtype=np.int8)]
     )
-    return normal_validation, fraud_features, labels, len(normal_validation), len(fraud_features)
+    return normal_test, fraud_features, labels, len(normal_test), len(fraud_features)
 
 
 def _score_in_chunks(predictor: AnomalyPredictor, features: np.ndarray) -> np.ndarray:
@@ -117,7 +115,7 @@ def evaluate(dataset_path: Path | None = None) -> dict:
     evaluation = {
         "dataset": dataset.name,
         "evaluated_at": time.time(),
-        "normal_validation_samples": n_normal,
+        "normal_test_samples": n_normal,
         "fraud_samples": n_fraud,
         "pr_auc": round(float(average_precision_score(labels, scores)), 4),
         "roc_auc": round(float(roc_auc_score(labels, scores)), 4),
@@ -136,7 +134,7 @@ def evaluate(dataset_path: Path | None = None) -> dict:
     with open(metadata_path, "w", encoding="utf-8") as handle:
         json.dump(metadata, handle, indent=2)
 
-    logger.info("Normal validation samples: %d | fraud samples: %d", n_normal, n_fraud)
+    logger.info("Normal test samples: %d | fraud samples: %d", n_normal, n_fraud)
     logger.info(
         "PR-AUC: %.4f | ROC-AUC: %.4f | normal MSE mean: %.6f | fraud MSE mean: %.6f",
         evaluation["pr_auc"],

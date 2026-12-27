@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Coroutine
 from typing import Any
 
+import numpy as np
 import redis.asyncio as aioredis
 from redis.asyncio.client import Redis
 from redis.exceptions import ResponseError
@@ -20,7 +21,8 @@ from src.config import Settings, get_settings
 from src.logging_config import configure_logging
 from src.mlops.drift_monitor import DataDriftMonitor
 from src.mlops.retrain_pipeline import retrain_pipeline
-from src.schemas.telemetry import LatencyTelemetry
+from src.model.predictor import AnomalyPredictor, get_predictor
+from src.schemas.telemetry import DriftAlertPayload, LatencyTelemetry
 from src.schemas.transaction import TransactionPayload
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,7 @@ class TransactionConsumer:
         consumer_name: str | None = None,
         on_payload_callback: Callable[[TransactionPayload], Coroutine[Any, Any, None]] | None = None,
         drift_monitor: DataDriftMonitor | None = None,
+        predictor: AnomalyPredictor | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.consumer_name = consumer_name or self.settings.REDIS_CONSUMER_NAME
@@ -42,18 +45,33 @@ class TransactionConsumer:
         self._running = False
         self._on_payload_callback = on_payload_callback
         self._drift_monitor = drift_monitor
+        self._predictor = predictor
 
         self.latency_window: collections.deque[float] = collections.deque(maxlen=1000)
         self.validation_window: collections.deque[float] = collections.deque(maxlen=1000)
+        self.recent_normal_buffer: collections.deque[list[float]] = collections.deque(
+            maxlen=max(self.settings.DRIFT_WINDOW_SIZE, 2000)
+        )
         self.total_processed = 0
         self.total_validation_errors = 0
         self.total_latency_breaches = 0
+
+    def _get_predictor(self) -> AnomalyPredictor:
+        if self._predictor is None:
+            self._predictor = get_predictor()
+        return self._predictor
+
+    def _handle_drift_alert(self, alert: DriftAlertPayload) -> None:
+        retrain_pipeline.handle_drift_alert(
+            alert,
+            recent_samples=list(self.recent_normal_buffer),
+        )
 
     def _get_drift_monitor(self) -> DataDriftMonitor:
         if self._drift_monitor is None:
             self._drift_monitor = DataDriftMonitor(
                 settings=self.settings,
-                on_drift_alert=retrain_pipeline.handle_drift_alert,
+                on_drift_alert=self._handle_drift_alert,
             )
         return self._drift_monitor
 
@@ -138,7 +156,13 @@ class TransactionConsumer:
                 self.total_latency_breaches += 1
 
             try:
-                self._get_drift_monitor().record_inference_features(payload.to_feature_vector())
+                feature_vec = payload.to_feature_vector()
+                self._get_drift_monitor().record_inference_features(feature_vec)
+                predictor = self._get_predictor()
+                if predictor.is_ready:
+                    mse = float(predictor.score_features(np.asarray([feature_vec], dtype=np.float32))[0])
+                    if mse <= predictor.threshold:
+                        self.recent_normal_buffer.append(feature_vec)
             except Exception:
                 logger.exception("Could not record features for drift analysis")
 
